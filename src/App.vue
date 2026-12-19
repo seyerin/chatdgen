@@ -10,6 +10,7 @@
     type VideoSettingsState,
   } from './components/VideoSettingsModal.vue';
   import './styles/app.css';
+  import ScriptBuilder from './components/ScriptBuilder.vue';
 
   const scriptText = ref(`[typing A 1.0s]
   A: Bam
@@ -158,6 +159,30 @@
     }
     sound.stopTypingLoop();
   }
+
+function eventsToScript(events: ChatEvent[]): string {
+  const lines: string[] = [];
+  for (const ev of events) {
+    if (ev.type === 'typing' && ev.sender === 'left') {
+      lines.push(`[typing A ${(ev.durationMs / 1000).toFixed(1)}s]`);
+    } else if (ev.type === 'delay') {
+      lines.push(`[pause ${(ev.durationMs / 1000).toFixed(1)}s]`);
+    } else if (ev.type === 'message') {
+      const prefix = ev.sender === 'left' ? 'A' : 'B';
+      lines.push(`${prefix}: ${ev.text}`);
+      if (ev.readLabel) {
+        lines.push(`[read ${ev.readLabel.replace(/^Read\s+/i, '')}]`);
+      }
+    } else if (ev.type === 'reaction') {
+      lines.push(`[react ${ev.reaction}]`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function handleBuilderEventsUpdate(nextEvents: ChatEvent[]) {
+  scriptText.value = eventsToScript(nextEvents);
+}
 
   function playPreview() {
     const canvas = canvasRef.value;
@@ -320,13 +345,20 @@
           </label>
         </div>
 
-        <label class="field script-field">
-          <span>
-            Naskah AU (<code>A:</code> kiri, <code>B:</code> kanan, <code>[typing A 1.5s]</code>,
-            <code>[react heart]</code>, <code>[read 9:41 AM]</code>)
-          </span>
-          <textarea v-model="scriptText" class="script-box" />
-        </label>
+        <ScriptBuilder
+          :events="parsedEvents"
+          :contact-name="config.contactName"
+          :script-text="scriptText"
+          @update:events="handleBuilderEventsUpdate"
+          @update:script-text="scriptText = $event"
+        />
+
+        <details class="raw-script-details">
+          <summary>Mode Teks Naskah (opsional)</summary>
+          <label class="field script-field">
+            <textarea v-model="scriptText" class="script-box" />
+          </label>
+        </details>
 
         <p v-if="statusMsg" class="status-banner">{{ statusMsg }}</p>
       </section>
