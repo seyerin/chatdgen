@@ -18,6 +18,16 @@ export type ChatEvent =
     }
   | {
       id: string;
+      type: 'gif';
+      sender: SenderSide;
+      gifUrl: string;
+      text?: string;
+      alt?: string;
+      durationMs: number;
+      readLabel?: string;
+    }
+  | {
+      id: string;
       type: 'reaction';
       reaction: ReactionType;
       targetMessageId: string;

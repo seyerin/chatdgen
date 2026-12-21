@@ -1,8 +1,8 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import type { ChatConfig, ChatEvent } from '../types/chat';
-import { renderChatFrame } from './canvasRenderer';
+import { preloadGifsFromEvents, renderChatFrame } from './canvasRenderer';
 import type { ChatSoundEngine } from './sound';
-import { computeStateAt } from './timeline';
+import { computeStateAt, getTotalTimelineMs } from './timeline';
 
 export interface ExportMp4Options {
   canvas: HTMLCanvasElement;
@@ -36,16 +36,34 @@ export async function exportChatToMp4({
     );
   }
 
-  if (!events.length) {
+  const snapshotEvents = events.map((e) => ({ ...e }));
+  if (!snapshotEvents.length) {
     throw new Error('Tidak ada event naskah untuk di-export.');
   }
 
-  onProgress?.(0, 'Menyiapkan encoder MP4...');
+  onProgress?.(0, 'Menyiapkan GIF & encoder MP4...');
+  await preloadGifsFromEvents(snapshotEvents, 15000);
 
   const fps = 30;
   const frameDurationUs = Math.round(1_000_000 / fps);
-  const durationMs = Math.max(totalMs, 500);
+  const computedTotalMs = getTotalTimelineMs(snapshotEvents);
+  const durationMs = Math.max(totalMs, computedTotalMs, 500);
   const totalFrames = Math.ceil((durationMs / 1000) * fps);
+
+  console.log('[mp4exporter] start', {
+    totalMsProp: totalMs,
+    computedTotalMs,
+    durationMs,
+    totalFrames,
+    gifEvents: snapshotEvents
+      .filter((e) => e.type === 'gif')
+      .map((e) => ({
+        id: e.id,
+        durationMs: (e as { durationMs?: number }).durationMs,
+        hasUrl: Boolean((e as { gifUrl?: string }).gifUrl),
+        urlLen: ((e as { gifUrl?: string }).gifUrl || '').length,
+      })),
+  });
 
   const sampleRate = 48000;
   const numChannels = 1;
@@ -120,14 +138,24 @@ export async function exportChatToMp4({
       if (isCancelled()) break;
       if (encoderError) throw new Error(encoderError);
 
-      const elapsedMs = Math.min((frameIdx / fps) * 1000, durationMs);
+      const timestampUs = frameIdx * frameDurationUs;
+      const elapsedMs = Math.min(timestampUs / 1000, durationMs);
       const pct = Math.round(((frameIdx + 1) / totalFrames) * 100);
       onProgress?.(elapsedMs, `Rendering MP4... ${pct}%`);
 
-      const state = computeStateAt(events, elapsedMs);
-      renderChatFrame(ctx, config, { ...state, avatarImg });
+      const state = computeStateAt(snapshotEvents, elapsedMs);
+      if (frameIdx === totalFrames - 1) {
+        console.log(
+          '[mp4exporter] last frame kinds:',
+          state.visibleMessages.map((m) => ({
+            id: m.id,
+            kind: (m as { kind?: string }).kind,
+            hasGif: Boolean((m as { gifUrl?: string }).gifUrl),
+          }))
+        );
+      }
+      renderChatFrame(ctx, config, { ...state, elapsedMs, avatarImg });
 
-      const timestampUs = frameIdx * frameDurationUs;
       const frame = new VideoFrame(canvas, {
         timestamp: timestampUs,
         duration: frameDurationUs,
@@ -135,6 +163,9 @@ export async function exportChatToMp4({
 
       try {
         if (encoder.state === 'configured') {
+          while (encoder.encodeQueueSize > 8 && !isCancelled()) {
+            await new Promise((r) => setTimeout(r, 4));
+          }
           encoder.encode(frame, { keyFrame: frameIdx % fps === 0 });
         }
       } finally {
@@ -153,7 +184,7 @@ export async function exportChatToMp4({
     }
 
     if (audioEncoder && audioEncoder.state === 'configured' && !audioEncoderError) {
-      const pcm = sound.renderTimelinePcm(events, durationMs, sampleRate);
+      const pcm = sound.renderTimelinePcm(snapshotEvents, durationMs, sampleRate);
       const chunkSize = 2048;
 
       for (let offset = 0; offset < pcm.length; offset += chunkSize) {

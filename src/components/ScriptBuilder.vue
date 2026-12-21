@@ -14,12 +14,16 @@ const emit = defineEmits<{
 }>();
 
 type ModeTab = 'write' | 'bulk';
+type DraftKind = 'text' | 'gif';
 
 interface MessageCardItem {
   key: string;
   id: string;
+  kind: DraftKind;
   sender: SenderSide;
   text: string;
+  gifUrl: string;
+  gifDurationSec: number;
   waitEnabled: boolean;
   waitSeconds: number;
   reaction: string;
@@ -28,8 +32,11 @@ interface MessageCardItem {
 }
 
 const activeTab = ref<ModeTab>('write');
+const draftKind = ref<DraftKind>('text');
 const draftSender = ref<SenderSide>('left');
 const draftText = ref('');
+const draftGifUrl = ref('');
+const draftGifDurationSec = ref(2.5);
 const draftWaitEnabled = ref(true);
 const draftWaitSeconds = ref(1.0);
 const draftReaction = ref('');
@@ -69,27 +76,37 @@ const cards = computed<MessageCardItem[]>(() => {
       i++;
     }
 
-    if (i < evs.length && evs[i].type === 'message') {
-      const msg = evs[i] as Extract<ChatEvent, { type: 'message' }>;
-      const msgId = msg.id;
+    if (i < evs.length && (evs[i].type === 'message' || evs[i].type === 'gif')) {
+      const ev = evs[i] as Extract<ChatEvent, { type: 'message' | 'gif' }>;
+      const itemId = ev.id;
       let reaction = '';
       i++;
 
       while (i < evs.length && evs[i].type === 'reaction') {
         const reactEv = evs[i] as Extract<ChatEvent, { type: 'reaction' }>;
-        if (reactEv.targetMessageId === msgId) {
+        if (reactEv.targetMessageId === itemId) {
           reaction = reactEv.reaction;
         }
         i++;
       }
 
-      const rawRead = msg.readLabel ? msg.readLabel.replace(/^Read\s+/i, '') : '';
+      const isGif = ev.type === 'gif';
+      const evText = isGif ? ((ev as { text?: string; alt?: string }).text ?? (ev as { alt?: string }).alt ?? '') : ev.text;
+      const evReadLabel = (ev as { readLabel?: string }).readLabel ?? '';
+      const rawRead = evReadLabel ? evReadLabel.replace(/^Read\s+/i, '') : '';
+      const evSender = (ev as { sender: SenderSide }).sender;
+      const evGifUrl = isGif ? (ev as { gifUrl?: string }).gifUrl ?? '' : '';
+      const evDurationMs = isGif ? (ev as { durationMs?: number }).durationMs ?? 2500 : 2500;
+
       result.push({
-        key: msgId,
-        id: msgId,
-        sender: msg.sender,
-        text: msg.text,
-        waitEnabled: msg.sender === 'left' ? hasTyping || waitMs > 0 : waitMs > 0,
+        key: itemId,
+        id: itemId,
+        kind: isGif ? 'gif' : 'text',
+        sender: evSender,
+        text: evText,
+        gifUrl: evGifUrl,
+        gifDurationSec: isGif ? Number((evDurationMs / 1000).toFixed(1)) : 2.5,
+        waitEnabled: evSender === 'left' ? hasTyping || waitMs > 0 : waitMs > 0,
         waitSeconds: Number(((waitMs || 1000) / 1000).toFixed(1)),
         reaction,
         readLabel: rawRead,
@@ -127,14 +144,30 @@ function cardsToEvents(items: MessageCardItem[]): ChatEvent[] {
       }
     }
 
-    out.push({
-      id: item.id,
-      type: 'message',
-      sender: item.sender,
-      text: item.text,
-      time: '',
-      readLabel: item.showRead && item.readLabel.trim() ? `Read ${item.readLabel.trim()}` : undefined,
-    });
+    const readLabel =
+      item.showRead && item.readLabel.trim() ? `Read ${item.readLabel.trim()}` : undefined;
+
+    if (item.kind === 'gif') {
+      out.push({
+        id: item.id,
+        type: 'gif',
+        sender: item.sender,
+        gifUrl: item.gifUrl.trim(),
+        text: item.text.trim() || undefined,
+        alt: item.text.trim() || undefined,
+        durationMs: Math.max(800, Math.round((Number(item.gifDurationSec) || 2.5) * 1000)),
+        readLabel,
+      });
+    } else {
+      out.push({
+        id: item.id,
+        type: 'message',
+        sender: item.sender,
+        text: item.text,
+        time: '',
+        readLabel,
+      });
+    }
 
     if (item.reaction) {
       out.push({
@@ -154,15 +187,34 @@ function commitCards(items: MessageCardItem[]) {
   emit('update:events', cardsToEvents(items));
 }
 
+function handleGifUpload(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    draftGifUrl.value = String(reader.result || '');
+  };
+  reader.readAsDataURL(file);
+}
+
 function appendMessage(side: SenderSide) {
-  const clean = draftText.value.trim();
-  if (!clean) return;
+  const cleanText = draftText.value.trim();
+  const cleanGif = draftGifUrl.value.trim();
+
+  if (draftKind.value === 'gif') {
+    if (!cleanGif) return;
+  } else if (!cleanText) {
+    return;
+  }
 
   const newCard: MessageCardItem = {
     key: makeId('msg'),
     id: makeId('msg'),
+    kind: draftKind.value,
     sender: side,
-    text: clean,
+    text: cleanText,
+    gifUrl: cleanGif,
+    gifDurationSec: Math.max(0.8, Number(draftGifDurationSec.value) || 2.5),
     waitEnabled: side === 'left' ? draftWaitEnabled.value : false,
     waitSeconds: Number(draftWaitSeconds.value) || 1,
     reaction: draftReaction.value,
@@ -172,13 +224,14 @@ function appendMessage(side: SenderSide) {
 
   commitCards([...cards.value, newCard]);
   draftText.value = '';
+  draftGifUrl.value = '';
   draftReaction.value = '';
   draftReadTime.value = '';
 }
 
 function handleComposerKeydown(e: KeyboardEvent) {
   if (e.key !== 'Enter') return;
-  if (e.shiftKey) return; // newline
+  if (e.shiftKey) return;
 
   e.preventDefault();
   if (e.metaKey || e.ctrlKey) {
@@ -191,6 +244,14 @@ function handleComposerKeydown(e: KeyboardEvent) {
 
 function updateCardText(id: string, text: string) {
   commitCards(cards.value.map((c) => (c.id === id ? { ...c, text } : c)));
+}
+
+function updateCardGifDuration(id: string, sec: number) {
+  commitCards(
+    cards.value.map((c) =>
+      c.id === id ? { ...c, gifDurationSec: Math.max(0.8, Number(sec) || 2.5) } : c
+    )
+  );
 }
 
 function updateCardSender(id: string, sender: SenderSide) {
@@ -323,16 +384,73 @@ function applyBulkScript() {
 
     <template v-if="activeTab === 'write'">
       <div class="composer-box">
-        <textarea
-          v-model="draftText"
-          rows="3"
-          placeholder="Type message..."
-          class="composer-textarea"
-          @keydown="handleComposerKeydown"
-        />
-        <p class="composer-hint">
-          Enter adds the message · Ctrl/Cmd + Enter adds it as the other side · Shift + Enter for a line break
-        </p>
+        <div class="kind-switch">
+          <button
+            type="button"
+            class="action-chip"
+            :class="{ active: draftKind === 'text' }"
+            @click="draftKind = 'text'"
+          >
+            Text
+          </button>
+          <button
+            type="button"
+            class="action-chip"
+            :class="{ active: draftKind === 'gif' }"
+            @click="draftKind = 'gif'"
+          >
+            GIF
+          </button>
+        </div>
+
+        <template v-if="draftKind === 'text'">
+          <textarea
+            v-model="draftText"
+            rows="3"
+            placeholder="Type message..."
+            class="composer-textarea"
+            @keydown="handleComposerKeydown"
+          />
+          <p class="composer-hint">
+            Enter adds the message · Ctrl/Cmd + Enter adds it as the other side · Shift + Enter for a line break
+          </p>
+        </template>
+
+        <template v-else>
+          <div class="gif-composer">
+            <input
+              type="file"
+              accept="image/gif"
+              class="compact-input"
+              @change="handleGifUpload"
+            />
+            <input
+              v-model="draftGifUrl"
+              type="text"
+              placeholder="Atau paste URL / data URL GIF..."
+              class="compact-input"
+            />
+            <label class="inline-toggle">
+              <span>Durasi</span>
+              <input
+                v-model.number="draftGifDurationSec"
+                type="number"
+                step="0.5"
+                min="0.8"
+                max="15"
+                class="sec-input"
+              />
+              <span>s</span>
+            </label>
+            <input
+              v-model="draftText"
+              type="text"
+              placeholder="Caption / alt (opsional)"
+              class="compact-input"
+            />
+            <img v-if="draftGifUrl" :src="draftGifUrl" alt="GIF preview" class="gif-thumb" />
+          </div>
+        </template>
 
         <div class="send-as-block">
           <span class="send-as-label">Send as</span>
@@ -370,7 +488,7 @@ function applyBulkScript() {
               max="6"
               class="sec-input"
             />
-            <span>s</span>
+            <span>sec</span>
           </label>
 
           <select v-model="draftReaction" class="compact-select">
@@ -434,12 +552,25 @@ function applyBulkScript() {
               <span class="meta-muted">
                 {{ card.showRead && card.readLabel ? `Read ${card.readLabel}` : 'No time' }}
               </span>
+              <span v-if="card.kind === 'gif'" class="count-pill">GIF · {{ card.gifDurationSec }}s</span>
               <span v-if="card.reaction" class="reaction-chip">
                 {{ card.reaction === 'heart' ? '❤️' : card.reaction === 'like' ? '👍' : '😂' }}
               </span>
             </div>
 
+            <template v-if="card.kind === 'gif'">
+              <img :src="card.gifUrl" :alt="card.text || 'GIF'" class="gif-thumb" />
+              <input
+                :value="card.text"
+                type="text"
+                placeholder="Caption (opsional)"
+                class="compact-input"
+                @input="updateCardText(card.id, ($event.target as HTMLInputElement).value)"
+              />
+            </template>
+
             <textarea
+              v-else
               :value="card.text"
               rows="2"
               class="card-textarea"
@@ -514,6 +645,22 @@ function applyBulkScript() {
                     :value="card.waitSeconds"
                     class="sec-input"
                     @input="updateCardWaitSec(card.id, Number(($event.target as HTMLInputElement).value))"
+                  />
+                  <span>s</span>
+                </div>
+              </div>
+
+              <div v-if="card.kind === 'gif'" class="drawer-row">
+                <span>Durasi GIF</span>
+                <div class="drawer-right">
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.8"
+                    max="15"
+                    :value="card.gifDurationSec"
+                    class="sec-input"
+                    @input="updateCardGifDuration(card.id, Number(($event.target as HTMLInputElement).value))"
                   />
                   <span>s</span>
                 </div>

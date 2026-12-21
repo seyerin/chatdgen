@@ -36,11 +36,11 @@ export class ChatSoundEngine {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
 
-    const bufferSize = Math.floor(this.ctx.sampleRate * 0.018);
+    const bufferSize = Math.floor(this.ctx.sampleRate * 0.014);
     const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.35));
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.28));
     }
 
     const noise = this.ctx.createBufferSource();
@@ -48,12 +48,12 @@ export class ChatSoundEngine {
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = 1400 + Math.random() * 500;
-    filter.Q.value = 2.2;
+    filter.frequency.value = 1650 + Math.random() * 450;
+    filter.Q.value = 2.6;
 
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+    gain.gain.setValueAtTime(0.085, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.014);
 
     noise.connect(filter);
     filter.connect(gain);
@@ -63,7 +63,6 @@ export class ChatSoundEngine {
   }
 
   startTypingLoop() {
-    // Sengaja dikosongkan: typing indicator kiri tidak mengeluarkan suara ketik.
     this.stopTypingLoop();
   }
 
@@ -83,19 +82,19 @@ export class ChatSoundEngine {
     const gain = this.ctx.createGain();
 
     osc.type = 'sine';
-    const baseFreq = sender === 'right' ? 520 : 440;
-    osc.frequency.setValueAtTime(baseFreq * 0.75, now);
-    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.25, now + 0.065);
+    const baseFreq = sender === 'right' ? 540 : 450;
+    osc.frequency.setValueAtTime(baseFreq * 0.78, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.28, now + 0.048);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.12, now + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    gain.gain.linearRampToValueAtTime(0.12, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
 
     osc.connect(gain);
     this.connectOutput(gain);
 
     osc.start(now);
-    osc.stop(now + 0.09);
+    osc.stop(now + 0.072);
   }
 
   playReactionPop() {
@@ -107,18 +106,18 @@ export class ChatSoundEngine {
     const gain = this.ctx.createGain();
 
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(580, now);
-    osc.frequency.exponentialRampToValueAtTime(860, now + 0.05);
+    osc.frequency.setValueAtTime(600, now);
+    osc.frequency.exponentialRampToValueAtTime(880, now + 0.038);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.065, now + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    gain.gain.linearRampToValueAtTime(0.07, now + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.052);
 
     osc.connect(gain);
     this.connectOutput(gain);
 
     osc.start(now);
-    osc.stop(now + 0.07);
+    osc.stop(now + 0.056);
   }
 
   renderTimelinePcm(
@@ -130,13 +129,13 @@ export class ChatSoundEngine {
     const pcm = new Float32Array(totalSamples);
 
     const addKeyTapAt = (startSec: number, volumeScale = 1) => {
-      const durSec = 0.018;
+      const durSec = 0.014;
       const startSample = Math.floor(startSec * sampleRate);
       const len = Math.min(Math.floor(durSec * sampleRate), totalSamples - startSample);
       if (len <= 0) return;
 
-      const centerFreq = 1400 + Math.random() * 500;
-      const q = 2.2;
+      const centerFreq = 1650 + Math.random() * 450;
+      const q = 2.6;
       const omega = (2 * Math.PI * centerFreq) / sampleRate;
       const alpha = Math.sin(omega) / (2 * q);
       const b0 = alpha;
@@ -150,7 +149,7 @@ export class ChatSoundEngine {
       let y1 = 0;
       let y2 = 0;
       for (let i = 0; i < len; i++) {
-        const rawNoise = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.35));
+        const rawNoise = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.28));
         const filtered = (b0 * rawNoise + b2 * x2 - a1 * y1 - a2 * y2) / a0;
         x2 = x1;
         x1 = rawNoise;
@@ -158,33 +157,33 @@ export class ChatSoundEngine {
         y1 = filtered;
 
         const t = i / sampleRate;
-        const env = t < 0.018 ? 0.08 * Math.pow(0.001 / 0.08, t / 0.018) : 0;
-        pcm[startSample + i] += filtered * env * 2.5 * volumeScale;
+        const env = t < durSec ? 0.085 * Math.pow(0.001 / 0.085, t / durSec) : 0;
+        pcm[startSample + i] += filtered * env * 2.6 * volumeScale;
       }
     };
 
     const addBubblePopAt = (startSec: number, sender: 'left' | 'right') => {
-      const durSec = 0.09;
+      const durSec = 0.072;
       const startSample = Math.floor(startSec * sampleRate);
       const len = Math.min(Math.floor(durSec * sampleRate), totalSamples - startSample);
       if (len <= 0) return;
 
-      const baseFreq = sender === 'right' ? 520 : 440;
-      const fStart = baseFreq * 0.75;
-      const fEnd = baseFreq * 1.25;
+      const baseFreq = sender === 'right' ? 540 : 450;
+      const fStart = baseFreq * 0.78;
+      const fEnd = baseFreq * 1.28;
       let phase = 0;
 
       for (let i = 0; i < len; i++) {
         const t = i / sampleRate;
-        const freqRatio = Math.min(1, t / 0.065);
+        const freqRatio = Math.min(1, t / 0.048);
         const freq = fStart * Math.pow(fEnd / fStart, freqRatio);
         phase += (2 * Math.PI * freq) / sampleRate;
 
         let gain = 0.001;
-        if (t <= 0.01) {
-          gain = 0.001 + (0.12 - 0.001) * (t / 0.01);
-        } else if (t <= 0.085) {
-          gain = 0.12 * Math.pow(0.001 / 0.12, (t - 0.01) / (0.085 - 0.01));
+        if (t <= 0.006) {
+          gain = 0.001 + (0.12 - 0.001) * (t / 0.006);
+        } else if (t <= 0.068) {
+          gain = 0.12 * Math.pow(0.001 / 0.12, (t - 0.006) / (0.068 - 0.006));
         } else {
           gain = 0;
         }
@@ -194,26 +193,26 @@ export class ChatSoundEngine {
     };
 
     const addReactionPopAt = (startSec: number) => {
-      const durSec = 0.07;
+      const durSec = 0.056;
       const startSample = Math.floor(startSec * sampleRate);
       const len = Math.min(Math.floor(durSec * sampleRate), totalSamples - startSample);
       if (len <= 0) return;
 
-      const fStart = 580;
-      const fEnd = 860;
+      const fStart = 600;
+      const fEnd = 880;
       let phase = 0;
 
       for (let i = 0; i < len; i++) {
         const t = i / sampleRate;
-        const freqRatio = Math.min(1, t / 0.05);
+        const freqRatio = Math.min(1, t / 0.038);
         const freq = fStart * Math.pow(fEnd / fStart, freqRatio);
         phase += (2 * Math.PI * freq) / sampleRate;
 
         let gain = 0.001;
-        if (t <= 0.008) {
-          gain = 0.001 + (0.065 - 0.001) * (t / 0.008);
-        } else if (t <= 0.065) {
-          gain = 0.065 * Math.pow(0.001 / 0.065, (t - 0.008) / (0.065 - 0.008));
+        if (t <= 0.005) {
+          gain = 0.001 + (0.07 - 0.001) * (t / 0.005);
+        } else if (t <= 0.052) {
+          gain = 0.07 * Math.pow(0.001 / 0.07, (t - 0.005) / (0.052 - 0.005));
         } else {
           gain = 0;
         }
@@ -228,13 +227,15 @@ export class ChatSoundEngine {
 
       if (ev.type === 'message') {
         if (ev.sender === 'right') {
-          for (let t = 0; t < durMs; t += 115) {
-            addKeyTapAt((cursorMs + t) / 1000, 0.45);
+          for (let t = 0; t < durMs; t += 96) {
+            addKeyTapAt((cursorMs + t) / 1000, 0.65);
           }
           addBubblePopAt((cursorMs + durMs) / 1000, 'right');
         } else {
-          addBubblePopAt(cursorMs / 1000, 'left');
+          addBubblePopAt((cursorMs + durMs) / 1000, 'left');
         }
+      } else if (ev.type === 'gif') {
+        addBubblePopAt((cursorMs + durMs) / 1000, ev.sender);
       } else if (ev.type === 'reaction') {
         addReactionPopAt(cursorMs / 1000);
       }

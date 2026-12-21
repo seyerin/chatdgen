@@ -16,6 +16,223 @@ export interface RenderState {
   avatarImg: HTMLImageElement | null;
 }
 
+interface DecodedGifFrame {
+  canvas: HTMLCanvasElement;
+  durationMs: number;
+}
+
+interface GifCacheEntry {
+  status: 'loading' | 'ready' | 'error';
+  frames: DecodedGifFrame[];
+  totalDurationMs: number;
+  aspectRatio: number; // h / w
+  fallbackImg?: HTMLImageElement;
+}
+
+type GifReadyListener = () => void;
+
+const gifCache = new Map<string, GifCacheEntry>();
+const gifListeners = new Map<string, Set<GifReadyListener>>();
+
+function notifyGifReady(url: string) {
+  const set = gifListeners.get(url);
+  if (!set) return;
+  for (const cb of set) cb();
+  set.clear();
+}
+
+export function onGifReady(url: string, cb: GifReadyListener): () => void {
+  const entry = gifCache.get(url);
+  if (entry && (entry.status === 'ready' || entry.status === 'error')) {
+    cb();
+    return () => {};
+  }
+  let set = gifListeners.get(url);
+  if (!set) {
+    set = new Set();
+    gifListeners.set(url, set);
+  }
+  set.add(cb);
+  return () => {
+    set?.delete(cb);
+  };
+}
+
+function getGifCacheEntry(url: string): GifCacheEntry | null {
+  if (!url) return null;
+
+  const existing = gifCache.get(url);
+  if (existing) return existing;
+
+  const entry: GifCacheEntry = {
+    status: 'loading',
+    frames: [],
+    totalDurationMs: 1000,
+    aspectRatio: 0.82,
+  };
+  gifCache.set(url, entry);
+
+  void (async () => {
+    try {
+      const canUseImageDecoder =
+        typeof window !== 'undefined' &&
+        'ImageDecoder' in window &&
+        typeof (window as unknown as { ImageDecoder?: unknown }).ImageDecoder === 'function';
+
+      if (canUseImageDecoder) {
+        const res = await fetch(url);
+        const buf = await res.arrayBuffer();
+        const ImageDecoderCtor = (
+          window as unknown as {
+            ImageDecoder: new (init: { data: ArrayBuffer; type: string }) => {
+              tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } };
+              decode: (opts: { frameIndex: number }) => Promise<{
+                image: {
+                  displayWidth: number;
+                  displayHeight: number;
+                  duration?: number;
+                  close: () => void;
+                };
+              }>;
+              close: () => void;
+            };
+          }
+        ).ImageDecoder;
+
+        const decoder = new ImageDecoderCtor({ data: buf, type: 'image/gif' });
+        await decoder.tracks.ready;
+
+        const frameCount = Math.max(1, decoder.tracks.selectedTrack.frameCount || 1);
+        const frames: DecodedGifFrame[] = [];
+        let accMs = 0;
+
+        for (let idx = 0; idx < frameCount; idx++) {
+          const { image } = await decoder.decode({ frameIndex: idx });
+          const fw = Math.max(1, image.displayWidth || 320);
+          const fh = Math.max(1, image.displayHeight || 320);
+
+          if (idx === 0) {
+            entry.aspectRatio = fh / fw;
+          }
+
+          const frameCanvas = document.createElement('canvas');
+          frameCanvas.width = fw;
+          frameCanvas.height = fh;
+          const fctx = frameCanvas.getContext('2d');
+          if (fctx) {
+            fctx.drawImage(image as unknown as CanvasImageSource, 0, 0, fw, fh);
+          }
+
+          const durUs = image.duration && image.duration > 0 ? image.duration : 100_000;
+          const durationMs = Math.max(20, Math.round(durUs / 1000));
+          image.close();
+
+          frames.push({ canvas: frameCanvas, durationMs });
+          accMs += durationMs;
+        }
+
+        decoder.close();
+
+        if (frames.length > 0) {
+          entry.frames = frames;
+          entry.totalDurationMs = Math.max(100, accMs);
+          entry.status = 'ready';
+          notifyGifReady(url);
+          return;
+        }
+      }
+    } catch {
+      // Fallback ke HTMLImageElement bila ImageDecoder gagal atau tidak didukung
+    }
+
+    const img = new Image();
+    if (!url.startsWith('data:') && !url.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      const nw = Math.max(1, img.naturalWidth || 1);
+      const nh = Math.max(1, img.naturalHeight || 1);
+      entry.aspectRatio = nh / nw;
+      entry.fallbackImg = img;
+      entry.status = 'ready';
+      notifyGifReady(url);
+    };
+    img.onerror = () => {
+      entry.status = 'error';
+      notifyGifReady(url);
+    };
+    img.src = url;
+  })();
+
+  return entry;
+}
+
+function drawGifFrame(
+  ctx: CanvasRenderingContext2D,
+  url: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  localElapsedMs: number
+) {
+  const entry = getGifCacheEntry(url);
+  if (!entry || entry.status === 'error') {
+    ctx.fillStyle = '#fee2e2';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x + 1.5, y + 1.5, w - 3, h - 3);
+    ctx.fillStyle = '#991b1b';
+    ctx.font = '700 22px -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('GIF ERR', x + w / 2, y + h / 2);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    return;
+  }
+
+  let source: CanvasImageSource | null = null;
+  let sw = w;
+  let sh = h;
+
+  if (entry.status === 'ready' && entry.frames.length > 0) {
+    const total = Math.max(1, entry.totalDurationMs);
+    const mod = ((localElapsedMs % total) + total) % total;
+    let cursor = 0;
+    let chosen = entry.frames[entry.frames.length - 1];
+
+    for (const f of entry.frames) {
+      cursor += Math.max(1, f.durationMs);
+      if (mod < cursor) {
+        chosen = f;
+        break;
+      }
+    }
+    source = chosen.canvas;
+    sw = chosen.canvas.width;
+    sh = chosen.canvas.height;
+  } else if (entry.fallbackImg && entry.fallbackImg.complete && entry.fallbackImg.naturalWidth > 0) {
+    source = entry.fallbackImg;
+    sw = entry.fallbackImg.naturalWidth;
+    sh = entry.fallbackImg.naturalHeight;
+  }
+
+  if (!source) {
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(x, y, w, h);
+    return;
+  }
+
+  const scale = Math.min(w / sw, h / sh);
+  const drawW = sw * scale;
+  const drawH = sh * scale;
+  const drawX = x + (w - drawW) / 2;
+  const drawY = y + (h - drawH) / 2;
+  ctx.drawImage(source, drawX, drawY, drawW, drawH);
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -47,7 +264,6 @@ function drawBubbleWithTail(
   drawRoundedRect(ctx, x, y, w, h, r);
   ctx.fill();
 
-  // Tail khas iMessage di sudut bawah
   ctx.beginPath();
   if (side === 'right') {
     ctx.moveTo(x + w - 16, y + h - 8);
@@ -114,6 +330,34 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
   return lines.length ? lines : [''];
 }
 
+export async function preloadGifUrl(url: string, timeoutMs = 12000): Promise<void> {
+  if (!url) return;
+  const entry = getGifCacheEntry(url);
+  if (!entry) return;
+  if (entry.status === 'ready' || entry.status === 'error') return;
+
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const cur = gifCache.get(url);
+    if (!cur || cur.status === 'ready' || cur.status === 'error') return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+export async function preloadGifsFromEvents(
+  events: Array<{ type: string; gifUrl?: string }>,
+  timeoutMs = 12000
+): Promise<void> {
+  const urls = Array.from(
+    new Set(
+      events
+        .filter((e) => e.type === 'gif' && typeof e.gifUrl === 'string' && e.gifUrl.length > 0)
+        .map((e) => e.gifUrl as string)
+    )
+  );
+  await Promise.all(urls.map((u) => preloadGifUrl(u, timeoutMs)));
+}
+
 export function renderChatFrame(
   ctx: CanvasRenderingContext2D,
   config: ChatConfig,
@@ -122,17 +366,14 @@ export function renderChatFrame(
   const W = ctx.canvas.width; // 1080
   const H = ctx.canvas.height; // 1920
 
-  // 1. Background putih bersih ala iOS
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, W, H);
 
-  // Map reaction aktif berdasarkan targetMessageId
   const reactionByMsgId = new Map<string, ActiveReactionRender>();
   for (const r of state.activeReactions ?? []) {
     reactionByMsgId.set(r.targetMessageId, r);
   }
 
-  // 2. Hitung layout bubble
   const bubbleMaxW = 690;
   const fontSize = 35;
   const lineHeight = 46;
@@ -145,6 +386,9 @@ export function renderChatFrame(
   interface BubbleLayout {
     id?: string;
     sender: SenderSide;
+    kind: 'text' | 'gif';
+    gifUrl?: string;
+    gifElapsedMs?: number;
     lines: string[];
     boxW: number;
     boxH: number;
@@ -158,19 +402,48 @@ export function renderChatFrame(
   const layouts: BubbleLayout[] = [];
 
   for (const msg of state.visibleMessages) {
-    // Hitung ukuran bubble dari teks final supaya tidak melompat saat ngetik
+    const msgAny = msg as VisibleMessageState & {
+      kind?: 'text' | 'gif';
+      gifUrl?: string;
+      appearMs?: number;
+    };
+    const activeReact = reactionByMsgId.get(msg.id);
+
+    if (msgAny.kind === 'gif' && msgAny.gifUrl) {
+      const cached = gifCache.get(msgAny.gifUrl);
+      const ratio = cached?.aspectRatio && cached.aspectRatio > 0 ? cached.aspectRatio : 0.82;
+      const gifW = 460;
+      const gifH = Math.max(240, Math.min(540, Math.round(gifW * ratio)));
+      const captionLines = msg.text ? wrapText(ctx, msg.text, gifW - 32) : [];
+      const captionH = captionLines.length > 0 ? captionLines.length * 36 + 16 : 0;
+
+      layouts.push({
+        id: msg.id,
+        sender: msg.sender,
+        kind: 'gif',
+        gifUrl: msgAny.gifUrl,
+        gifElapsedMs: Math.max(0, state.elapsedMs - (msgAny.appearMs ?? 0)),
+        lines: captionLines,
+        boxW: gifW,
+        boxH: gifH + captionH,
+        reaction: activeReact?.reaction,
+        reactionProgress: activeReact?.progress ?? 1,
+        readLabel: msg.readLabel,
+      });
+      continue;
+    }
+
     const finalLines = wrapText(ctx, msg.text, bubbleMaxW - padX * 2);
     const maxLineW = Math.max(...finalLines.map((l) => ctx.measureText(l).width), 60);
     const boxW = Math.min(bubbleMaxW, maxLineW + padX * 2);
     const boxH = finalLines.length * lineHeight + padY * 2;
 
-    // Isi yang dirender mengikuti progres ketik real-time
     const lines = wrapText(ctx, msg.visibleText, bubbleMaxW - padX * 2);
-    const activeReact = reactionByMsgId.get(msg.id);
 
     layouts.push({
       id: msg.id,
       sender: msg.sender,
+      kind: 'text',
       lines,
       boxW,
       boxH,
@@ -184,6 +457,7 @@ export function renderChatFrame(
   if (state.activeTyping) {
     layouts.push({
       sender: state.activeTyping.sender,
+      kind: 'text',
       lines: ['•••'],
       boxW: 140,
       boxH: 76,
@@ -204,7 +478,6 @@ export function renderChatFrame(
 
   const scrollOffset = Math.max(0, totalContentH - viewportH + 30);
 
-  // 3. Area pesan
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, viewportTop, W, viewportH);
@@ -212,7 +485,6 @@ export function renderChatFrame(
 
   let cursorY = viewportTop + 16 - scrollOffset;
 
-  // Label tanggal di atas percakapan ("Today 9:41 AM")
   ctx.fillStyle = '#8e8e93';
   ctx.font = `500 24px -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = 'center';
@@ -236,6 +508,48 @@ export function renderChatFrame(
         ctx.beginPath();
         ctx.arc(x + 40 + i * 30, cursorY + item.boxH / 2 + bounce, 7, 0, Math.PI * 2);
         ctx.fill();
+      }
+    } else if (item.kind === 'gif' && item.gifUrl) {
+      const hasCaption = item.lines.length > 0;
+      const captionH = hasCaption ? item.lines.length * 36 + 16 : 0;
+      const imgH = item.boxH - captionH;
+
+      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg);
+
+      ctx.save();
+      drawRoundedRect(ctx, x + 8, cursorY + 8, item.boxW - 16, imgH - 16, 26);
+      ctx.clip();
+      drawGifFrame(
+        ctx,
+        item.gifUrl,
+        x + 8,
+        cursorY + 8,
+        item.boxW - 16,
+        imgH - 16,
+        item.gifElapsedMs ?? state.elapsedMs
+      );
+      ctx.restore();
+
+      if (hasCaption) {
+        ctx.fillStyle = item.sender === 'right' ? '#ffffff' : '#111827';
+        ctx.font = `400 28px -apple-system, BlinkMacSystemFont, sans-serif`;
+        item.lines.forEach((line, idx) => {
+          ctx.fillText(line, x + 20, cursorY + imgH + (idx + 0.7) * 34);
+        });
+      }
+
+      if (item.reaction) {
+        const badgeX = item.sender === 'right' ? x + 8 : x + item.boxW - 8;
+        drawReactionBadge(ctx, badgeX, cursorY - 6, item.reaction, item.reactionProgress ?? 1);
+      }
+
+      if (item.readLabel) {
+        ctx.fillStyle = '#8e8e93';
+        ctx.font = `500 22px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ctx.textAlign = 'right';
+        ctx.fillText(item.readLabel, W - 46, cursorY + item.boxH + 28);
+        ctx.textAlign = 'left';
+        cursorY += 30;
       }
     } else {
       drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg);
@@ -278,18 +592,15 @@ export function renderChatFrame(
 
   ctx.restore();
 
-  // 4. Header iMessage (Blur-like translucent white + divider)
   ctx.fillStyle = 'rgba(249, 249, 249, 0.96)';
   ctx.fillRect(0, 0, W, topBarH);
   ctx.fillStyle = '#e5e7eb';
   ctx.fillRect(0, topBarH - 2, W, 2);
 
-  // Status bar (Jam kiri, sinyal & baterai kanan)
   ctx.fillStyle = '#111827';
   ctx.font = `600 30px -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.fillText(config.clockTime, 56, 56);
 
-  // Ikon baterai sederhana di kanan atas
   ctx.strokeStyle = '#111827';
   ctx.lineWidth = 3;
   drawRoundedRect(ctx, W - 108, 34, 48, 24, 6);
@@ -298,7 +609,6 @@ export function renderChatFrame(
   ctx.fillRect(W - 103, 39, 38, 14);
   ctx.fillRect(W - 57, 41, 4, 10);
 
-  // Tombol Back (<) kiri & FaceTime icon lingkaran kanan
   ctx.strokeStyle = '#007aff';
   ctx.lineWidth = 5;
   ctx.lineCap = 'round';
@@ -317,7 +627,6 @@ export function renderChatFrame(
   drawRoundedRect(ctx, W - 83, 140, 22, 18, 4);
   ctx.stroke();
 
-  // Avatar bulat di tengah
   const avatarX = W / 2;
   const avatarY = 128;
   const avatarR = 48;
@@ -328,7 +637,16 @@ export function renderChatFrame(
   ctx.clip();
 
   if (state.avatarImg) {
-    ctx.drawImage(state.avatarImg, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
+    const img = state.avatarImg;
+    const sw = img.naturalWidth || img.width || avatarR * 2;
+    const sh = img.naturalHeight || img.height || avatarR * 2;
+    const destSize = avatarR * 2;
+    const scale = Math.max(destSize / sw, destSize / sh);
+    const drawW = sw * scale;
+    const drawH = sh * scale;
+    const drawX = avatarX - drawW / 2;
+    const drawY = avatarY - drawH / 2;
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
   } else {
     ctx.fillStyle = '#cbd5e1';
     ctx.fillRect(avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
@@ -340,7 +658,6 @@ export function renderChatFrame(
   }
   ctx.restore();
 
-  // Pill nama kontak ("Riley >")
   ctx.font = `600 26px -apple-system, BlinkMacSystemFont, sans-serif`;
   const nameLabel = `${config.contactName} ›`;
   const headerPillW = ctx.measureText(nameLabel).width + 36;
@@ -352,17 +669,14 @@ export function renderChatFrame(
   ctx.textAlign = 'center';
   ctx.fillText(nameLabel, W / 2, 218);
 
-  // Ikon gembok kecil di bawah nama
   ctx.fillStyle = '#9ca3af';
   ctx.font = `500 20px sans-serif`;
   ctx.fillText('🔒', W / 2, 260);
   ctx.textAlign = 'left';
 
-  // 5. Footer iMessage ("+ [ iMessage   ↑ ]")
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, H - bottomBarH, W, bottomBarH);
 
-  // Tombol "+" bulat kiri
   ctx.beginPath();
   ctx.arc(72, H - 72, 30, 0, Math.PI * 2);
   ctx.fillStyle = '#f1f5f9';
@@ -373,7 +687,6 @@ export function renderChatFrame(
   ctx.fillText('+', 72, H - 59);
   ctx.textAlign = 'left';
 
-  // Input pill kanan + tombol kirim saat ada draft aktif
   const draft = state.composerDraft;
   const hasDraft = Boolean(draft && draft.visibleText.length > 0);
   const showSendBtn = Boolean(hasDraft && draft?.sender === 'right');

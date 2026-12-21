@@ -13,6 +13,9 @@ export interface ActiveReactionState {
 export interface VisibleMessageState {
   id: string;
   sender: SenderSide;
+  kind?: 'text' | 'gif';
+  gifUrl?: string;
+  appearMs?: number;
   text: string;
   visibleText: string;
   isTypingText: boolean;
@@ -47,6 +50,7 @@ export function easeOutBack(t: number): number {
 export function getEventDurationMs(ev: ChatEvent): number {
   if (ev.type === 'message') return getMessageDurationMs(ev.text);
   if (ev.type === 'reaction') return REACTION_DURATION_MS;
+  if (ev.type === 'gif') return Math.max(100, ev.durationMs || 450);
   return ev.durationMs;
 }
 
@@ -85,31 +89,36 @@ export function computeStateAt(events: ChatEvent[], elapsedMs: number): Computed
           visibleMessages.push({
             id: ev.id,
             sender: 'right',
+            kind: 'text',
+            appearMs: start,
             text: ev.text,
             visibleText: ev.text,
             isTypingText: false,
-            readLabel: 'readLabel' in ev ? (ev.readLabel as string | undefined) : undefined,
+            readLabel: ev.readLabel,
           });
         }
       } else if (elapsedMs >= end) {
         visibleMessages.push({
           id: ev.id,
           sender: 'left',
+          kind: 'text',
+          appearMs: start,
           text: ev.text,
           visibleText: ev.text,
           isTypingText: false,
-          readLabel: 'readLabel' in ev ? (ev.readLabel as string | undefined) : undefined,
+          readLabel: ev.readLabel,
         });
       }
     } else if (ev.type === 'typing') {
       const nextEv = events[i + 1];
-      const nextIsOwnLeftMessage =
-        nextEv?.type === 'message' && nextEv.sender === 'left';
+      const nextIsOwnLeftItem =
+        nextEv !== undefined &&
+        (nextEv.type === 'message' || nextEv.type === 'gif') &&
+        nextEv.sender === 'left';
 
-      // Typing indicator kiri hanya aktif saat benar-benar menunggu pesan A berikutnya
       if (
         ev.sender === 'left' &&
-        nextIsOwnLeftMessage &&
+        nextIsOwnLeftItem &&
         elapsedMs >= start &&
         elapsedMs < end
       ) {
@@ -130,6 +139,21 @@ export function computeStateAt(events: ChatEvent[], elapsedMs: number): Computed
           targetMessageId: ev.targetMessageId,
           reaction: ev.reaction,
           progress: easeOutBack(rawT),
+        });
+      }
+    } else if (ev.type === 'gif') {
+      if (elapsedMs >= start) {
+        const caption = ev.text ?? ev.alt ?? '';
+        visibleMessages.push({
+          id: ev.id,
+          sender: ev.sender,
+          kind: 'gif',
+          gifUrl: ev.gifUrl || '',
+          appearMs: start,
+          text: caption,
+          visibleText: caption,
+          isTypingText: false,
+          readLabel: ev.readLabel,
         });
       }
     }
