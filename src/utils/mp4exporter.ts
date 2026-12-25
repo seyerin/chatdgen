@@ -1,7 +1,11 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import type { ChatConfig, ChatEvent } from '../types/chat';
-import { preloadGifsFromEvents, renderChatFrame } from './canvasRenderer';
-import type { ChatSoundEngine } from './sound';
+import {
+  type ChatThemeId,
+  preloadGifsFromEvents,
+  renderChatFrame,
+} from './canvasRenderer';
+import type { ChatSoundEngine, SoundPreset } from './sound';
 import { computeStateAt, getTotalTimelineMs } from './timeline';
 
 export interface ExportMp4Options {
@@ -11,6 +15,8 @@ export interface ExportMp4Options {
   totalMs: number;
   avatarImg: HTMLImageElement | null;
   sound: ChatSoundEngine;
+  themeId?: ChatThemeId;
+  soundPreset?: SoundPreset;
   isCancelled: () => boolean;
   onProgress?: (elapsedMs: number, statusText: string) => void;
 }
@@ -22,6 +28,8 @@ export async function exportChatToMp4({
   totalMs,
   avatarImg,
   sound,
+  themeId = 'imessage',
+  soundPreset,
   isCancelled,
   onProgress,
 }: ExportMp4Options): Promise<'completed' | 'cancelled'> {
@@ -41,6 +49,9 @@ export async function exportChatToMp4({
     throw new Error('Tidak ada event naskah untuk di-export.');
   }
 
+  const resolvedPreset: SoundPreset =
+    soundPreset ?? (themeId === 'messenger-amber' ? 'messenger' : 'imessage');
+
   onProgress?.(0, 'Menyiapkan GIF & encoder MP4...');
   await preloadGifsFromEvents(snapshotEvents, 15000);
 
@@ -49,21 +60,6 @@ export async function exportChatToMp4({
   const computedTotalMs = getTotalTimelineMs(snapshotEvents);
   const durationMs = Math.max(totalMs, computedTotalMs, 500);
   const totalFrames = Math.ceil((durationMs / 1000) * fps);
-
-  console.log('[mp4exporter] start', {
-    totalMsProp: totalMs,
-    computedTotalMs,
-    durationMs,
-    totalFrames,
-    gifEvents: snapshotEvents
-      .filter((e) => e.type === 'gif')
-      .map((e) => ({
-        id: e.id,
-        durationMs: (e as { durationMs?: number }).durationMs,
-        hasUrl: Boolean((e as { gifUrl?: string }).gifUrl),
-        urlLen: ((e as { gifUrl?: string }).gifUrl || '').length,
-      })),
-  });
 
   const sampleRate = 48000;
   const numChannels = 1;
@@ -144,17 +140,7 @@ export async function exportChatToMp4({
       onProgress?.(elapsedMs, `Rendering MP4... ${pct}%`);
 
       const state = computeStateAt(snapshotEvents, elapsedMs);
-      if (frameIdx === totalFrames - 1) {
-        console.log(
-          '[mp4exporter] last frame kinds:',
-          state.visibleMessages.map((m) => ({
-            id: m.id,
-            kind: (m as { kind?: string }).kind,
-            hasGif: Boolean((m as { gifUrl?: string }).gifUrl),
-          }))
-        );
-      }
-      renderChatFrame(ctx, config, { ...state, elapsedMs, avatarImg });
+      renderChatFrame(ctx, config, { ...state, elapsedMs, avatarImg }, themeId);
 
       const frame = new VideoFrame(canvas, {
         timestamp: timestampUs,
@@ -184,7 +170,12 @@ export async function exportChatToMp4({
     }
 
     if (audioEncoder && audioEncoder.state === 'configured' && !audioEncoderError) {
-      const pcm = sound.renderTimelinePcm(snapshotEvents, durationMs, sampleRate);
+      const pcm = sound.renderTimelinePcm(
+        snapshotEvents,
+        durationMs,
+        sampleRate,
+        resolvedPreset
+      );
       const chunkSize = 2048;
 
       for (let offset = 0; offset < pcm.length; offset += chunkSize) {
@@ -225,7 +216,7 @@ export async function exportChatToMp4({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `imessage-au-${Date.now()}.mp4`;
+    a.download = `${themeId}-au-${Date.now()}.mp4`;
     a.click();
     URL.revokeObjectURL(url);
 
@@ -242,4 +233,4 @@ export async function exportChatToMp4({
       // ignore
     }
   }
-}
+} 

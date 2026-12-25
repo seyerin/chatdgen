@@ -1,10 +1,76 @@
 import type { ChatConfig, ReactionType, SenderSide } from '../types/chat';
 import type { ComposerDraftState, VisibleMessageState } from './timeline';
 
+export type ChatThemeId = 'imessage' | 'messenger-amber';
+
+export interface ChatTheme {
+  id: ChatThemeId;
+  canvasBg: string;
+  topBarBg: string;
+  topBarBorder: string;
+  accent: string;
+  bubbleRightBg: string;
+  bubbleLeftBg: string;
+  textRight: string;
+  textLeft: string;
+  mutedText: string;
+  pillBg: string;
+  composerBg: string;
+  composerBorder: string;
+  composerPlaceholder: string;
+  reactionBg: string;
+  tailStyle: 'imessage' | 'pill';
+  showHeaderLock: boolean;
+  showHeaderSubtitle: boolean;
+}
+
+export const CHAT_THEMES: Record<ChatThemeId, ChatTheme> = {
+  imessage: {
+    id: 'imessage',
+    canvasBg: '#ffffff',
+    topBarBg: 'rgba(249, 249, 249, 0.96)',
+    topBarBorder: '#e5e7eb',
+    accent: '#007aff',
+    bubbleRightBg: '#007aff',
+    bubbleLeftBg: '#e9e9eb',
+    textRight: '#ffffff',
+    textLeft: '#111827',
+    mutedText: '#8e8e93',
+    pillBg: '#f1f5f9',
+    composerBg: '#ffffff',
+    composerBorder: '#e2e8f0',
+    composerPlaceholder: 'iMessage',
+    reactionBg: '#38bdf8',
+    tailStyle: 'imessage',
+    showHeaderLock: true,
+    showHeaderSubtitle: false,
+  },
+  'messenger-amber': {
+    id: 'messenger-amber',
+    canvasBg: '#ffffff',
+    topBarBg: '#ffffff',
+    topBarBorder: '#f1f5f9',
+    accent: '#f59e0b',
+    bubbleRightBg: '#f59e0b',
+    bubbleLeftBg: '#f1f5f9',
+    textRight: '#111827',
+    textLeft: '#111827',
+    mutedText: '#64748b',
+    pillBg: '#fef3c7',
+    composerBg: '#ffffff',
+    composerBorder: '#e2e8f0',
+    composerPlaceholder: 'Aa',
+    reactionBg: '#f59e0b',
+    tailStyle: 'pill',
+    showHeaderLock: false,
+    showHeaderSubtitle: true,
+  },
+};
+
 export interface ActiveReactionRender {
   targetMessageId: string;
   reaction: ReactionType;
-  progress: number; // hasil easeOutBack (sekitar 0 -> ~1.05 -> 1)
+  progress: number;
 }
 
 export interface RenderState {
@@ -25,7 +91,7 @@ interface GifCacheEntry {
   status: 'loading' | 'ready' | 'error';
   frames: DecodedGifFrame[];
   totalDurationMs: number;
-  aspectRatio: number; // h / w
+  aspectRatio: number;
   fallbackImg?: HTMLImageElement;
 }
 
@@ -33,6 +99,37 @@ type GifReadyListener = () => void;
 
 const gifCache = new Map<string, GifCacheEntry>();
 const gifListeners = new Map<string, Set<GifReadyListener>>();
+
+const canvasScrollState = new WeakMap<
+  HTMLCanvasElement,
+  { scrollY: number; lastElapsedMs: number }
+>();
+
+function computeSmoothScrollY(
+  canvas: HTMLCanvasElement,
+  targetScrollY: number,
+  elapsedMs: number
+): number {
+  const prev = canvasScrollState.get(canvas);
+  if (!prev) {
+    canvasScrollState.set(canvas, { scrollY: targetScrollY, lastElapsedMs: elapsedMs });
+    return targetScrollY;
+  }
+
+  const dtMs = elapsedMs - prev.lastElapsedMs;
+  if (dtMs < -120 || dtMs > 600) {
+    canvasScrollState.set(canvas, { scrollY: targetScrollY, lastElapsedMs: elapsedMs });
+    return targetScrollY;
+  }
+
+  const dtSec = Math.max(0.001, Math.min(0.08, dtMs / 1000));
+  const lambda = 11.5;
+  const alpha = 1 - Math.exp(-lambda * dtSec);
+  const nextScrollY = prev.scrollY + (targetScrollY - prev.scrollY) * alpha;
+
+  canvasScrollState.set(canvas, { scrollY: nextScrollY, lastElapsedMs: elapsedMs });
+  return nextScrollY;
+}
 
 function notifyGifReady(url: string) {
   const set = gifListeners.get(url);
@@ -257,12 +354,15 @@ function drawBubbleWithTail(
   w: number,
   h: number,
   side: SenderSide,
-  fill: string
+  fill: string,
+  tailStyle: ChatTheme['tailStyle'] = 'imessage'
 ) {
-  const r = 34;
+  const r = tailStyle === 'pill' ? 38 : 34;
   ctx.fillStyle = fill;
   drawRoundedRect(ctx, x, y, w, h, r);
   ctx.fill();
+
+  if (tailStyle === 'pill') return;
 
   ctx.beginPath();
   if (side === 'right') {
@@ -283,6 +383,7 @@ function drawReactionBadge(
   x: number,
   y: number,
   reaction: ReactionType,
+  theme: ChatTheme,
   progress = 1
 ) {
   if (progress <= 0) return;
@@ -297,17 +398,17 @@ function drawReactionBadge(
 
   ctx.beginPath();
   ctx.arc(0, 0, 24, 0, Math.PI * 2);
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillStyle = theme.reactionBg;
   ctx.fill();
   ctx.lineWidth = 4;
-  ctx.strokeStyle = '#ffffff';
+  ctx.strokeStyle = theme.canvasBg;
   ctx.stroke();
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 22px system-ui, sans-serif';
+  ctx.font = '700 22px -apple-system, BlinkMacSystemFont, "Apple Color Emoji", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const symbol = reaction === 'heart' ? '♥' : reaction === 'like' ? '👍' : 'HA';
+  const symbol = reaction === 'heart' ? '❤️' : reaction === 'like' ? '👍' : '😂';
   ctx.fillText(symbol, 0, 1);
   ctx.restore();
 }
@@ -361,12 +462,14 @@ export async function preloadGifsFromEvents(
 export function renderChatFrame(
   ctx: CanvasRenderingContext2D,
   config: ChatConfig,
-  state: RenderState
+  state: RenderState,
+  themeId: ChatThemeId = 'imessage'
 ) {
+  const theme = CHAT_THEMES[themeId] ?? CHAT_THEMES.imessage;
   const W = ctx.canvas.width; // 1080
   const H = ctx.canvas.height; // 1920
 
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = theme.canvasBg;
   ctx.fillRect(0, 0, W, H);
 
   const reactionByMsgId = new Map<string, ActiveReactionRender>();
@@ -389,6 +492,7 @@ export function renderChatFrame(
     kind: 'text' | 'gif';
     gifUrl?: string;
     gifElapsedMs?: number;
+    appearProgress: number;
     lines: string[];
     boxW: number;
     boxH: number;
@@ -406,8 +510,10 @@ export function renderChatFrame(
       kind?: 'text' | 'gif';
       gifUrl?: string;
       appearMs?: number;
+      appearProgress?: number;
     };
     const activeReact = reactionByMsgId.get(msg.id);
+    const appearProgress = msgAny.appearProgress ?? 1;
 
     if (msgAny.kind === 'gif' && msgAny.gifUrl) {
       const cached = gifCache.get(msgAny.gifUrl);
@@ -423,6 +529,7 @@ export function renderChatFrame(
         kind: 'gif',
         gifUrl: msgAny.gifUrl,
         gifElapsedMs: Math.max(0, state.elapsedMs - (msgAny.appearMs ?? 0)),
+        appearProgress,
         lines: captionLines,
         boxW: gifW,
         boxH: gifH + captionH,
@@ -437,13 +544,13 @@ export function renderChatFrame(
     const maxLineW = Math.max(...finalLines.map((l) => ctx.measureText(l).width), 60);
     const boxW = Math.min(bubbleMaxW, maxLineW + padX * 2);
     const boxH = finalLines.length * lineHeight + padY * 2;
-
     const lines = wrapText(ctx, msg.visibleText, bubbleMaxW - padX * 2);
 
     layouts.push({
       id: msg.id,
       sender: msg.sender,
       kind: 'text',
+      appearProgress,
       lines,
       boxW,
       boxH,
@@ -458,6 +565,7 @@ export function renderChatFrame(
     layouts.push({
       sender: state.activeTyping.sender,
       kind: 'text',
+      appearProgress: 1,
       lines: ['•••'],
       boxW: 140,
       boxH: 76,
@@ -476,7 +584,8 @@ export function renderChatFrame(
     dateBlockH +
     layouts.reduce((acc, item) => acc + item.boxH + gap + (item.readLabel ? 30 : 0), 0);
 
-  const scrollOffset = Math.max(0, totalContentH - viewportH + 30);
+  const targetScrollY = Math.max(0, totalContentH - viewportH + 36);
+  const scrollOffset = computeSmoothScrollY(ctx.canvas, targetScrollY, state.elapsedMs);
 
   ctx.save();
   ctx.beginPath();
@@ -485,7 +594,7 @@ export function renderChatFrame(
 
   let cursorY = viewportTop + 16 - scrollOffset;
 
-  ctx.fillStyle = '#8e8e93';
+  ctx.fillStyle = theme.mutedText;
   ctx.font = `500 24px -apple-system, BlinkMacSystemFont, sans-serif`;
   ctx.textAlign = 'center';
   ctx.fillText(config.dateHeader, W / 2, cursorY + 26);
@@ -497,12 +606,21 @@ export function renderChatFrame(
     cursorY += extraTop;
 
     const x = item.sender === 'right' ? W - 44 - item.boxW : 44;
-    const bg = item.sender === 'right' ? '#007aff' : '#e9e9eb';
+    const bg = item.sender === 'right' ? theme.bubbleRightBg : theme.bubbleLeftBg;
+    const fg = item.sender === 'right' ? theme.textRight : theme.textLeft;
+
+    const pop = item.appearProgress ?? 1;
+    const liftY = item.isTyping ? 0 : (1 - Math.min(1.08, pop)) * 22;
+    const alpha = item.isTyping ? 1 : Math.min(1, Math.max(0, pop * 1.25));
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(0, liftY);
 
     if (item.isTyping && state.activeTyping) {
-      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg);
+      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg, theme.tailStyle);
       const phase = state.activeTyping.elapsedMs / 180;
-      ctx.fillStyle = item.sender === 'right' ? '#ffffff' : '#8e8e93';
+      ctx.fillStyle = item.sender === 'right' ? theme.textRight : theme.mutedText;
       for (let i = 0; i < 3; i++) {
         const bounce = Math.sin(phase - i * 0.9) * 6;
         ctx.beginPath();
@@ -514,7 +632,7 @@ export function renderChatFrame(
       const captionH = hasCaption ? item.lines.length * 36 + 16 : 0;
       const imgH = item.boxH - captionH;
 
-      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg);
+      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg, theme.tailStyle);
 
       ctx.save();
       drawRoundedRect(ctx, x + 8, cursorY + 8, item.boxW - 16, imgH - 16, 26);
@@ -531,7 +649,7 @@ export function renderChatFrame(
       ctx.restore();
 
       if (hasCaption) {
-        ctx.fillStyle = item.sender === 'right' ? '#ffffff' : '#111827';
+        ctx.fillStyle = fg;
         ctx.font = `400 28px -apple-system, BlinkMacSystemFont, sans-serif`;
         item.lines.forEach((line, idx) => {
           ctx.fillText(line, x + 20, cursorY + imgH + (idx + 0.7) * 34);
@@ -540,11 +658,18 @@ export function renderChatFrame(
 
       if (item.reaction) {
         const badgeX = item.sender === 'right' ? x + 8 : x + item.boxW - 8;
-        drawReactionBadge(ctx, badgeX, cursorY - 6, item.reaction, item.reactionProgress ?? 1);
+        drawReactionBadge(
+          ctx,
+          badgeX,
+          cursorY - 6,
+          item.reaction,
+          theme,
+          item.reactionProgress ?? 1
+        );
       }
 
       if (item.readLabel) {
-        ctx.fillStyle = '#8e8e93';
+        ctx.fillStyle = theme.mutedText;
         ctx.font = `500 22px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.textAlign = 'right';
         ctx.fillText(item.readLabel, W - 46, cursorY + item.boxH + 28);
@@ -552,9 +677,9 @@ export function renderChatFrame(
         cursorY += 30;
       }
     } else {
-      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg);
+      drawBubbleWithTail(ctx, x, cursorY, item.boxW, item.boxH, item.sender, bg, theme.tailStyle);
 
-      ctx.fillStyle = item.sender === 'right' ? '#ffffff' : '#111827';
+      ctx.fillStyle = fg;
       ctx.font = `400 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
       item.lines.forEach((line, idx) => {
         const textY = cursorY + padY + (idx + 0.78) * lineHeight;
@@ -573,12 +698,13 @@ export function renderChatFrame(
           badgeX,
           cursorY - 6,
           item.reaction,
+          theme,
           item.reactionProgress ?? 1
         );
       }
 
       if (item.readLabel) {
-        ctx.fillStyle = '#8e8e93';
+        ctx.fillStyle = theme.mutedText;
         ctx.font = `500 22px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.textAlign = 'right';
         ctx.fillText(item.readLabel, W - 46, cursorY + item.boxH + 28);
@@ -587,14 +713,17 @@ export function renderChatFrame(
       }
     }
 
+    ctx.restore();
+
     cursorY += item.boxH + gap;
   }
 
   ctx.restore();
 
-  ctx.fillStyle = 'rgba(249, 249, 249, 0.96)';
+  // Top bar
+  ctx.fillStyle = theme.topBarBg;
   ctx.fillRect(0, 0, W, topBarH);
-  ctx.fillStyle = '#e5e7eb';
+  ctx.fillStyle = theme.topBarBorder;
   ctx.fillRect(0, topBarH - 2, W, 2);
 
   ctx.fillStyle = '#111827';
@@ -609,7 +738,7 @@ export function renderChatFrame(
   ctx.fillRect(W - 103, 39, 38, 14);
   ctx.fillRect(W - 57, 41, 4, 10);
 
-  ctx.strokeStyle = '#007aff';
+  ctx.strokeStyle = theme.accent;
   ctx.lineWidth = 5;
   ctx.lineCap = 'round';
   ctx.beginPath();
@@ -620,9 +749,9 @@ export function renderChatFrame(
 
   ctx.beginPath();
   ctx.arc(W - 68, 150, 30, 0, Math.PI * 2);
-  ctx.fillStyle = '#f1f5f9';
+  ctx.fillStyle = theme.pillBg;
   ctx.fill();
-  ctx.strokeStyle = '#007aff';
+  ctx.strokeStyle = theme.accent;
   ctx.lineWidth = 3;
   drawRoundedRect(ctx, W - 83, 140, 22, 18, 4);
   ctx.stroke();
@@ -659,29 +788,36 @@ export function renderChatFrame(
   ctx.restore();
 
   ctx.font = `600 26px -apple-system, BlinkMacSystemFont, sans-serif`;
-  const nameLabel = `${config.contactName} ›`;
+  const nameLabel = theme.tailStyle === 'pill' ? config.contactName : `${config.contactName} ›`;
   const headerPillW = ctx.measureText(nameLabel).width + 36;
   drawRoundedRect(ctx, W / 2 - headerPillW / 2, 190, headerPillW, 40, 20);
-  ctx.fillStyle = '#f1f5f9';
+  ctx.fillStyle = theme.pillBg;
   ctx.fill();
 
   ctx.fillStyle = '#111827';
   ctx.textAlign = 'center';
   ctx.fillText(nameLabel, W / 2, 218);
 
-  ctx.fillStyle = '#9ca3af';
-  ctx.font = `500 20px sans-serif`;
-  ctx.fillText('🔒', W / 2, 260);
+  if (theme.showHeaderSubtitle) {
+    ctx.fillStyle = theme.mutedText;
+    ctx.font = `500 20px -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.fillText('Active now', W / 2, 260);
+  } else if (theme.showHeaderLock) {
+    ctx.fillStyle = '#9ca3af';
+    ctx.font = `500 20px sans-serif`;
+    ctx.fillText('🔒', W / 2, 260);
+  }
   ctx.textAlign = 'left';
 
-  ctx.fillStyle = '#ffffff';
+  // Bottom composer bar
+  ctx.fillStyle = theme.composerBg;
   ctx.fillRect(0, H - bottomBarH, W, bottomBarH);
 
   ctx.beginPath();
   ctx.arc(72, H - 72, 30, 0, Math.PI * 2);
-  ctx.fillStyle = '#f1f5f9';
+  ctx.fillStyle = theme.pillBg;
   ctx.fill();
-  ctx.fillStyle = '#64748b';
+  ctx.fillStyle = theme.accent;
   ctx.font = `400 38px sans-serif`;
   ctx.textAlign = 'center';
   ctx.fillText('+', 72, H - 59);
@@ -697,7 +833,7 @@ export function renderChatFrame(
   const pillH = 68;
 
   drawRoundedRect(ctx, pillX, pillY, inputPillW, pillH, 34);
-  ctx.strokeStyle = '#e2e8f0';
+  ctx.strokeStyle = theme.composerBorder;
   ctx.lineWidth = 3;
   ctx.stroke();
 
@@ -723,12 +859,12 @@ export function renderChatFrame(
     const showCaret = draft.isTyping ? Math.floor(state.elapsedMs / 450) % 2 === 0 : false;
     if (showCaret) {
       const caretX = textX - scrollX + textW + 4;
-      ctx.fillStyle = '#007aff';
+      ctx.fillStyle = theme.accent;
       ctx.fillRect(caretX, pillY + 18, 3, 32);
     }
   } else {
-    ctx.fillStyle = '#9ca3af';
-    ctx.fillText('iMessage', pillX + 30, H - 62);
+    ctx.fillStyle = theme.mutedText;
+    ctx.fillText(theme.composerPlaceholder, pillX + 30, H - 62);
   }
   ctx.restore();
 
@@ -738,10 +874,10 @@ export function renderChatFrame(
 
     ctx.beginPath();
     ctx.arc(sendX, sendY, 30, 0, Math.PI * 2);
-    ctx.fillStyle = '#007aff';
+    ctx.fillStyle = theme.accent;
     ctx.fill();
 
-    ctx.strokeStyle = '#ffffff';
+    ctx.strokeStyle = theme.textRight;
     ctx.lineWidth = 4;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';

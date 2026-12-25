@@ -2,8 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ChatConfig, ChatEvent } from './types/chat';
 import { parseAuScript } from './utils/parser';
-import { ChatSoundEngine } from './utils/sound';
-import { onGifReady, preloadGifsFromEvents, renderChatFrame } from './utils/canvasRenderer';
+import { ChatSoundEngine, type SoundPreset } from './utils/sound';
+import {
+  type ChatThemeId,
+  onGifReady,
+  preloadGifsFromEvents,
+  renderChatFrame,
+} from './utils/canvasRenderer';
 import { computeStateAt, getTotalTimelineMs } from './utils/timeline';
 import { exportChatToMp4 } from './utils/mp4exporter';
 import VideoSettingsModal, {
@@ -11,6 +16,8 @@ import VideoSettingsModal, {
 } from './components/VideoSettingsModal.vue';
 import './styles/app.css';
 import ScriptBuilder from './components/ScriptBuilder.vue';
+import ClockTimePicker from './components/ClockTimePicker.vue';
+
 
 const initialScript = `[typing A 1.0s]
 A: Bam
@@ -25,7 +32,8 @@ B: Nanti w anter ke kantor ya
 [react heart]
 [read 9:41 AM]`;
 
-const scriptText = ref(initialScript);
+const showMobileEditor = ref(false);
+
 const builderEvents = ref<ChatEvent[]>(parseAuScript(initialScript));
 
 const config = ref<ChatConfig>({
@@ -34,6 +42,14 @@ const config = ref<ChatConfig>({
   clockTime: '9:41 AM',
   dateHeader: 'Today 9:41 AM',
   soundEnabled: true,
+});
+
+const themeId = ref<ChatThemeId>('imessage');
+const soundOverride = ref<'auto' | SoundPreset>('auto');
+
+const activeSoundPreset = computed<SoundPreset>(() => {
+  if (soundOverride.value !== 'auto') return soundOverride.value;
+  return themeId.value === 'messenger-amber' ? 'messenger' : 'imessage';
 });
 
 const videoSettings = ref<VideoSettingsState>({
@@ -48,13 +64,22 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 const avatarImg = ref<HTMLImageElement | null>(null);
 const isPlaying = ref(false);
 const isExportingMp4 = ref(false);
+const isScrubbing = ref(false);
 const currentMs = ref(0);
 const statusMsg = ref('');
 
-const sound = new ChatSoundEngine();
+const sound = new ChatSoundEngine(activeSoundPreset.value);
 let rafId: number | null = null;
 let gifIdleRafId: number | null = null;
 let cancelExport = false;
+
+watch(
+  activeSoundPreset,
+  (preset) => {
+    sound.setPreset(preset);
+  },
+  { immediate: true }
+);
 
 const pauseBeforeTypingMs = computed(() => {
   switch (videoSettings.value.pausePreset) {
@@ -74,12 +99,11 @@ const pauseBeforeTypingMs = computed(() => {
 const effectiveEvents = computed<ChatEvent[]>(() => {
   const result: ChatEvent[] = [];
   const pauseMs = pauseBeforeTypingMs.value;
-  const speed = videoSettings.value.typingSpeed;
+  const speed = Math.max(0.25, videoSettings.value.typingSpeed || 1);
 
   for (const ev of builderEvents.value) {
     if (ev.type === 'typing') {
       if (!videoSettings.value.showTypingIndicator) continue;
-      if (ev.sender !== 'left') continue;
       if (pauseMs > 0) {
         result.push({
           id: `pause-${ev.id}`,
@@ -89,12 +113,21 @@ const effectiveEvents = computed<ChatEvent[]>(() => {
       }
       result.push({
         ...ev,
-        durationMs: Math.max(150, Math.round(ev.durationMs / speed)),
+        durationMs: Math.max(180, Math.round(ev.durationMs / speed)),
       });
     } else {
       result.push(ev);
     }
   }
+
+  if (result.length > 0) {
+    result.push({
+      id: 'end-buffer',
+      type: 'delay',
+      durationMs: 750,
+    });
+  }
+
   return result;
 });
 
@@ -113,24 +146,15 @@ function handleAvatarUpload(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = async () => {
+  reader.onload = () => {
     const url = reader.result as string;
     config.value.avatarDataUrl = url;
     const img = new Image();
-    img.src = url;
-    try {
-      if (img.decode) await img.decode();
-    } catch {
-      // Fallback ke onload
-    }
     img.onload = () => {
       avatarImg.value = img;
       renderAt(currentMs.value || totalMs.value);
     };
-    if (img.complete && img.naturalWidth > 0) {
-      avatarImg.value = img;
-      renderAt(currentMs.value || totalMs.value);
-    }
+    img.src = url;
   };
   reader.readAsDataURL(file);
 }
@@ -141,13 +165,14 @@ function renderAt(ms: number) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  currentMs.value = ms;
-  const state = computeStateAt(effectiveEvents.value, ms);
-  renderChatFrame(ctx, config.value, { ...state, avatarImg: avatarImg.value });
+  const clamped = Math.max(0, Math.min(ms, totalMs.value));
+  currentMs.value = clamped;
+  const state = computeStateAt(effectiveEvents.value, clamped);
+  renderChatFrame(ctx, config.value, { ...state, avatarImg: avatarImg.value }, themeId.value);
 }
 
 function showEndResult() {
-  stopPlayback();
+  stopPlayback(false);
   renderAt(totalMs.value);
   startGifIdleLoop();
 }
@@ -185,11 +210,16 @@ function startGifIdleLoop() {
       const ctx = canvas?.getContext('2d');
       if (ctx) {
         const state = computeStateAt(effectiveEvents.value, currentMs.value || totalMs.value);
-        renderChatFrame(ctx, config.value, {
-          ...state,
-          elapsedMs: now,
-          avatarImg: avatarImg.value,
-        });
+        renderChatFrame(
+          ctx,
+          config.value,
+          {
+            ...state,
+            elapsedMs: now,
+            avatarImg: avatarImg.value,
+          },
+          themeId.value
+        );
       }
     }
 
@@ -199,7 +229,7 @@ function startGifIdleLoop() {
   gifIdleRafId = requestAnimationFrame(tick);
 }
 
-function stopPlayback() {
+function stopPlayback(restartIdle = true) {
   cancelExport = true;
   isPlaying.value = false;
   if (rafId !== null) {
@@ -207,7 +237,7 @@ function stopPlayback() {
     rafId = null;
   }
   sound.stopTypingLoop();
-  if (!isExportingMp4.value) {
+  if (restartIdle && !isExportingMp4.value) {
     startGifIdleLoop();
   }
 }
@@ -225,53 +255,10 @@ function subscribeGifRedraw(evs: ChatEvent[]) {
   }
 }
 
-function eventsToScript(events: ChatEvent[]): string {
-  const lines: string[] = [];
-  for (const ev of events) {
-    if (ev.type === 'typing' && ev.sender === 'left') {
-      lines.push(`[typing A ${(ev.durationMs / 1000).toFixed(1)}s]`);
-    } else if (ev.type === 'delay') {
-      lines.push(`[pause ${(ev.durationMs / 1000).toFixed(1)}s]`);
-    } else if (ev.type === 'message') {
-      const prefix = ev.sender === 'left' ? 'A' : 'B';
-      lines.push(`${prefix}: ${ev.text}`);
-      if (ev.readLabel) {
-        lines.push(`[read ${ev.readLabel.replace(/^Read\s+/i, '')}]`);
-      }
-    } else if (ev.type === 'gif') {
-      const prefix = ev.sender === 'left' ? 'A' : 'B';
-      const label = ev.text || ev.alt || 'GIF';
-      lines.push(`${prefix}: [gif ${label}]`);
-      if (ev.readLabel) {
-        lines.push(`[read ${ev.readLabel.replace(/^Read\s+/i, '')}]`);
-      }
-    } else if (ev.type === 'reaction') {
-      lines.push(`[react ${ev.reaction}]`);
-    }
-  }
-  return lines.join('\n');
-}
-
 function handleBuilderEventsUpdate(nextEvents: ChatEvent[]) {
   builderEvents.value = nextEvents;
-  scriptText.value = eventsToScript(nextEvents);
   subscribeGifRedraw(nextEvents);
   void preloadGifsFromEvents(nextEvents);
-}
-
-function handleBulkScriptApply(nextText: string) {
-  scriptText.value = nextText;
-  const parsed = parseAuScript(nextText);
-  const existingGifs = builderEvents.value.filter((e) => e.type === 'gif');
-
-  if (existingGifs.length > 0 && !parsed.some((e) => e.type === 'gif')) {
-    builderEvents.value = [...parsed, ...existingGifs];
-  } else {
-    builderEvents.value = parsed;
-  }
-
-  subscribeGifRedraw(builderEvents.value);
-  void preloadGifsFromEvents(builderEvents.value);
 }
 
 function playPreview() {
@@ -281,18 +268,20 @@ function playPreview() {
   if (!ctx) return;
 
   stopGifIdleLoop();
-  stopPlayback();
+  stopPlayback(false);
   const events = effectiveEvents.value.map((e) => ({ ...e }));
   if (!events.length) return;
 
+  sound.setPreset(activeSoundPreset.value);
   if (config.value.soundEnabled) sound.init();
 
   isPlaying.value = true;
   statusMsg.value = '';
   const duration = totalMs.value;
   const startPerf = performance.now();
-  let prevDraftLen = 0;
-  let lastDraftTapPerf = 0;
+
+  let prevDraftText = '';
+  let nextTapAtPerf = 0;
   const triggeredMessageIds = new Set<string>();
   const triggeredReactionIds = new Set<string>();
 
@@ -305,37 +294,38 @@ function playPreview() {
     const state = computeStateAt(events, elapsed);
 
     const draft = state.composerDraft;
-    const draftLen = draft?.isTyping ? draft.visibleText.length : 0;
+    const draftText = draft?.isTyping && !draft.isHesitating ? draft.visibleText : '';
 
     if (config.value.soundEnabled) {
-      if (draftLen > prevDraftLen && now - lastDraftTapPerf > 95) {
-        sound.playKeyTap();
-        lastDraftTapPerf = now;
+      const textChanged = draftText !== prevDraftText && draftText.length > 0;
+      if (textChanged && now >= nextTapAtPerf) {
+        sound.playCue('key_tap');
+        nextTapAtPerf = now + (75 + Math.random() * 75);
       }
 
       for (const r of state.activeReactions) {
         if (!triggeredReactionIds.has(r.id)) {
           triggeredReactionIds.add(r.id);
-          sound.playReactionPop();
+          sound.playCue('reaction');
         }
       }
 
       for (const msg of state.visibleMessages) {
         if (!triggeredMessageIds.has(msg.id)) {
           triggeredMessageIds.add(msg.id);
-          sound.playBubblePop(msg.sender);
+          sound.playCue(msg.sender === 'right' ? 'bubble_out' : 'bubble_in');
         }
       }
     }
 
-    prevDraftLen = draftLen;
+    prevDraftText = draftText;
 
-    renderChatFrame(ctx, config.value, { ...state, avatarImg: avatarImg.value });
+    renderChatFrame(ctx, config.value, { ...state, avatarImg: avatarImg.value }, themeId.value);
 
     if (elapsed < duration) {
       rafId = requestAnimationFrame(step);
     } else {
-      stopPlayback();
+      stopPlayback(true);
     }
   };
 
@@ -350,7 +340,7 @@ async function exportMp4() {
   }
 
   stopGifIdleLoop();
-  stopPlayback();
+  stopPlayback(false);
   const events = effectiveEvents.value.map((e) => ({ ...e }));
   if (!events.length) return;
 
@@ -368,6 +358,8 @@ async function exportMp4() {
       totalMs: totalMs.value,
       avatarImg: avatarImg.value,
       sound,
+      themeId: themeId.value,
+      soundPreset: activeSoundPreset.value,
       isCancelled: () => cancelExport,
       onProgress: (elapsedMs, text) => {
         currentMs.value = elapsedMs;
@@ -393,15 +385,15 @@ function takeScreenshot() {
   const canvas = canvasRef.value;
   if (!canvas) return;
   const link = document.createElement('a');
-  link.download = `imessage-au-${Date.now()}.png`;
+  link.download = `${themeId.value}-au-${Date.now()}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
 }
 
 watch(
-  [builderEvents, config, videoSettings],
+  [builderEvents, config, videoSettings, themeId, soundOverride],
   () => {
-    if (!isPlaying.value && !isExportingMp4.value) {
+    if (!isPlaying.value && !isExportingMp4.value && !isScrubbing.value) {
       renderAt(totalMs.value);
       startGifIdleLoop();
     }
@@ -417,25 +409,59 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopGifIdleLoop();
-  stopPlayback();
+  stopPlayback(false);
 });
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :data-theme="themeId">
     <header class="topbar">
       <div class="brand">
         <span class="brand-dot"></span>
-        <span>AU Chat Studio</span>
+        <span>Chatsu</span>
       </div>
-      <span class="brand-sub">iMessage 9:16 • MP4 & PNG Export</span>
+      <span class="brand-sub">
+        {{ themeId === 'messenger-amber' ? 'Messenger Amber' : 'iMessage' }} 9:16 • MP4 & PNG Export
+      </span>
     </header>
 
     <main class="workspace">
-      <section class="editor-panel">
-        <h2 class="panel-title">Pengaturan & Naskah AU</h2>
+      <div
+        v-if="showMobileEditor"
+        class="editor-backdrop"
+        @click="showMobileEditor = false"
+      />
+
+      <section class="editor-panel" :class="{ 'is-open': showMobileEditor }">
+        <div class="panel-header-row">
+          <h2 class="panel-title">Pengaturan & Naskah AU</h2>
+          <button
+            type="button"
+            class="btn btn-outline mobile-only-close"
+            @click="showMobileEditor = false"
+          >
+            Tutup
+          </button>
+        </div>
 
         <div class="meta-grid">
+          <label class="field">
+            <span>Theme & Sound</span>
+            <select v-model="themeId">
+              <option value="imessage">iMessage (default)</option>
+              <option value="messenger-amber">Messenger Amber</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Sound Preset</span>
+            <select v-model="soundOverride">
+              <option value="auto">Auto (ngikut theme)</option>
+              <option value="imessage">iMessage</option>
+              <option value="messenger">Messenger</option>
+              <option value="retro">Retro</option>
+              <option value="minimal">Minimal</option>
+            </select>
+          </label>
           <label class="field">
             <span>Nama Kontak</span>
             <input v-model="config.contactName" type="text" />
@@ -446,7 +472,7 @@ onBeforeUnmount(() => {
           </label>
           <label class="field">
             <span>Jam Status Bar</span>
-            <input v-model="config.clockTime" type="text" />
+            <ClockTimePicker v-model="config.clockTime" variant="popover"/>
           </label>
           <label class="field">
             <span>Header Tanggal</span>
@@ -457,21 +483,8 @@ onBeforeUnmount(() => {
         <ScriptBuilder
           :events="builderEvents"
           :contact-name="config.contactName"
-          :script-text="scriptText"
           @update:events="handleBuilderEventsUpdate"
-          @update:script-text="handleBulkScriptApply"
         />
-
-        <details class="raw-script-details">
-          <summary>Mode Teks Naskah (opsional)</summary>
-          <label class="field script-field">
-            <textarea
-              :value="scriptText"
-              class="script-box"
-              @input="handleBulkScriptApply(($event.target as HTMLTextAreaElement).value)"
-            />
-          </label>
-        </details>
 
         <p v-if="statusMsg" class="status-banner">{{ statusMsg }}</p>
       </section>
@@ -480,8 +493,16 @@ onBeforeUnmount(() => {
         <canvas ref="canvasRef" width="1080" height="1920" class="phone-canvas" />
 
         <div class="control-bar">
-          <button @click="playPreview" :disabled="isPlaying" class="btn btn-primary">
+          <button @click.stop="playPreview" :disabled="isPlaying" class="btn btn-primary">
             ▶ Play
+          </button>
+
+          <button
+            type="button"
+            @click.stop="showMobileEditor = true"
+            class="btn btn-outline mobile-edit-btn"
+          >
+            ✎ Edit
           </button>
 
           <div class="scrubber-group">
@@ -492,25 +513,28 @@ onBeforeUnmount(() => {
               :max="totalMs"
               :value="currentMs"
               :disabled="isPlaying"
+              @pointerdown.stop="isScrubbing = true"
+              @pointerup.stop="isScrubbing = false"
+              @change.stop="isScrubbing = false"
               @input="(e) => renderAt(Number((e.target as HTMLInputElement).value))"
               class="scrubber"
             />
             <span class="time-text">{{ formatSec(totalMs) }}</span>
           </div>
 
-          <button @click="showSettingsModal = true" class="btn btn-outline">
+          <button @click.stop="showSettingsModal = true" class="btn btn-outline">
             🎬 Settings ({{ estSecondsBadge }})
           </button>
 
-          <button @click="takeScreenshot" :disabled="isExportingMp4" class="btn btn-outline">
+          <button @click.stop="takeScreenshot" :disabled="isExportingMp4" class="btn btn-outline">
             📷 PNG
           </button>
 
-          <button @click="exportMp4" :disabled="isPlaying" class="btn btn-export">
+          <button @click.stop="exportMp4" :disabled="isPlaying" class="btn btn-export">
             {{ isExportingMp4 ? '⏳ Rendering...' : '⬇ MP4' }}
           </button>
 
-          <button v-if="isPlaying" @click="stopPlayback" class="btn btn-danger">
+          <button v-if="isPlaying" @click.stop="stopPlayback(true)" class="btn btn-danger">
             Stop
           </button>
         </div>
